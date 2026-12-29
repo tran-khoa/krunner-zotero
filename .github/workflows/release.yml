@@ -1,0 +1,62 @@
+# To release: set the version in CMakeLists.txt, push, then
+#   git tag -a v0.3.0 -m "What changed"
+#   git push origin v0.3.0
+# The tag message becomes the release notes and the KDE Store changelog.
+name: Release
+
+on:
+  push:
+    tags: [ "v*" ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      STORE_USERNAME: ${{ secrets.OPENDESKTOP_USERNAME }}
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Check that the tag matches CMakeLists.txt
+      run: |
+        version=$(sed -n 's/^set(CMAKE_PROJECT_VERSION "\(.*\)")$/\1/p' CMakeLists.txt)
+        if [ "$TAG" != "v$version" ]; then
+          echo "::error::Tag is $TAG, but CMakeLists.txt has version $version"
+          exit 1
+        fi
+
+    # No top-level folder in the zip: KRunner's plugin installer needs install.sh at the root
+    - name: Create zip
+      run: git archive --format=zip -o "krunner-zotero-${TAG#v}.zip" HEAD ':!.github'
+
+    - name: Create GitHub release
+      run: |
+        # checkout replaces annotated tags with the bare commit, so fetch the tag with its message
+        git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+        gh release view "$TAG" > /dev/null 2>&1 ||
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-from-tag
+        gh release upload "$TAG" "krunner-zotero-${TAG#v}.zip" --clobber
+
+    # Unofficial action that logs in with the account password, hence pinned to a reviewed commit (v1.1.1)
+    - name: Publish to KDE Store
+      if: env.STORE_USERNAME != ''
+      uses: LabyStudio/opendesktop-publish@1189234f8ceb3e6413a5474e52d84a2496baf79d
+      with:
+        product-id: 2218889
+        username: ${{ secrets.OPENDESKTOP_USERNAME }}
+        password: ${{ secrets.OPENDESKTOP_PASSWORD }}
+        release: ${{ github.ref_name }}
+        release-assets: krunner-zotero-*.zip
+        # Older files stay on the page, but KRunner only offers the new one
+        archive-previous: all
+        archive-method: ocs-incompatible
