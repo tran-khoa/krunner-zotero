@@ -14,6 +14,15 @@ Inspired by [ZotHero](https://github.com/deanishe/zothero).
     <img src="./assets/screenshot.png" width="400"/>
 </div>
 
+## Requirements
+KDE Plasma 6 (KDE Frameworks >= 6.5, Qt >= 6.6). Plasma 5 is not supported, so this does not build on e.g. Debian 12.
+
+Build dependencies on Debian/Ubuntu:
+```
+sudo apt install git cmake extra-cmake-modules build-essential libkf6runner-dev libkf6i18n-dev libkf6kio-dev libkf6service-dev libkf6kcmutils-dev libkf6dbusaddons-bin nlohmann-json3-dev
+```
+`nlohmann-json3-dev` is optional, it is downloaded during the build if missing.
+
 ## Installation
 1. Clone this repository
     ```

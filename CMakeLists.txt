@@ -18,9 +18,13 @@ include(FeatureSummary)
 find_package(ECM ${KF6_MIN_VERSION} REQUIRED NO_MODULE)
 set(CMAKE_MODULE_PATH ${ECM_MODULE_PATH})
 
-include(FetchContent)
-FetchContent_Declare(json URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz DOWNLOAD_EXTRACT_TIMESTAMP NEW)
-FetchContent_MakeAvailable(json)
+# Prefer the system nlohmann_json, only download it if it is not installed
+find_package(nlohmann_json 3.11 QUIET)
+if (NOT nlohmann_json_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(json URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz DOWNLOAD_EXTRACT_TIMESTAMP NEW)
+    FetchContent_MakeAvailable(json)
+endif()
 
 include(KDEInstallDirs)
 include(KDECMakeSettings)
