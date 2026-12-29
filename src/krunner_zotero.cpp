@@ -5,10 +5,20 @@
 #include <QDir>
 #include <QStandardPaths>
 #include <QString>
+#include <algorithm>
 #include <index.h>
 
 Q_LOGGING_CATEGORY(KRunnerZotero, "krunner-zotero")
 
+namespace
+{
+/** Escapes everything but the formatting that Zotero supports in titles */
+QString toRichText(const QString &title)
+{
+    static const QRegularExpression formatting(QStringLiteral("&lt;(/?(?:i|b|sub|sup))&gt;"));
+    return title.toHtmlEscaped().replace(formatting, QStringLiteral("<\\1>"));
+}
+} // namespace
 
 void ZoteroRunner::init()
 {
@@ -32,15 +42,19 @@ void ZoteroRunner::match(KRunner::RunnerContext &context)
     for (const auto &[item, score] : results)
     {
         KRunner::QueryMatch match(this);
+        const auto title = item.title().isEmpty() ? QStringLiteral("[Untitled]") : toRichText(item.title());
+        const auto authors = item.authorSummary().toHtmlEscaped();
         if (item.year().isEmpty()) {
-            match.setText(QStringLiteral("<b>%1</b><br><i>%2</i>").arg(QString::fromStdString(item.meta.at("title")), item.authorSummary()));
+            match.setText(QStringLiteral("<b>%1</b><br><i>%2</i>").arg(title, authors));
         } else {
-            match.setText(QStringLiteral("<b>%1</b><br><i>%2 (%3)</i>").arg(QString::fromStdString(item.meta.at("title")), item.authorSummary(), item.year()));
+            match.setText(QStringLiteral("<b>%1</b><br><i>%2 (%3)</i>").arg(title, authors, item.year().toHtmlEscaped()));
         }
         match.setData(QString::fromStdString(json(item).dump()));
         match.setMultiLine(true);
         match.setIconName(QStringLiteral("zotero"));
-        match.setRelevance(score / results[0].second);
+        // Scores are negative, the best one comes first. They are 0 if only the item key matches.
+        const auto best = results.front().second;
+        match.setRelevance(best < 0 ? std::clamp(score / best, 0.01f, 1.0f) : 1.0);
         match.setCategoryRelevance(KRunner::QueryMatch::CategoryRelevance::High);
         matches.emplace_back(match);
     }
@@ -51,22 +65,8 @@ void ZoteroRunner::run(const KRunner::RunnerContext &context, const KRunner::Que
 {
     Q_UNUSED(context);
     const ZoteroItem item = json::parse(match.data().toString().toStdString()).get<ZoteroItem>();
-    for (const auto &attachment : item.attachments)
-    {
-        if (attachment.contentType == "application/pdf")
-        {
-            const QUrl url(QStringLiteral("zotero://open-pdf/library/items/") +
-                QString::fromStdString(attachment.key));
-            // ReSharper disable once CppDFAMemoryLeak
-            const auto job = new KIO::OpenUrlJob(url);
-            job->start();
-            return;
-        }
-    }
-    qCDebug(KRunnerZotero) << "No PDF attachment found, opening Zotero item." << QString::fromStdString(item.key);
-    const QUrl url(QStringLiteral("zotero://select/library/items/") + QString::fromStdString(item.key));
     // ReSharper disable once CppDFAMemoryLeak
-    const auto job = new KIO::OpenUrlJob(url);
+    const auto job = new KIO::OpenUrlJob(item.url());
     job->start();
 }
 

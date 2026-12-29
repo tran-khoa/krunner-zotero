@@ -14,15 +14,13 @@ public:
     {
     }
 
-    ~Index() = default;
     [[nodiscard]] std::vector<std::pair<ZoteroItem, float>> search(QString&& needle) const;
+    /** Creates the index if it is missing, outdated or damaged. Returns true if it was (re-)created. */
     bool setup() const;
-    void update(bool force = false) const;
+    /** Brings the index up to date if the Zotero database has changed */
+    void update() const;
 
 private:
     const QString m_dbIndexPath;
     const Zotero m_zotero;
-
-    [[nodiscard]] bool needs_update() const;
-    [[nodiscard]] QDateTime last_modified() const;
 };

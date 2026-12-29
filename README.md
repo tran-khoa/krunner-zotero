@@ -23,6 +23,11 @@ sudo apt install git cmake extra-cmake-modules build-essential libkf6runner-dev 
 ```
 `nlohmann-json3-dev` is optional, it is downloaded during the build if missing.
 
+To run the tests (on Debian/Ubuntu, they also need `libqt6sql6-sqlite`):
+```
+cmake -B build-test && cmake --build build-test --parallel && ctest --test-dir build-test --output-on-failure
+```
+
 ## Installation
 1. Clone this repository
     ```

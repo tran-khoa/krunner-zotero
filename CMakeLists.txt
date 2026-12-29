@@ -52,8 +52,14 @@ add_definitions(
         -DQT_NO_URL_CAST_FROM_STRING
 )
 
+# Off by default in KDE projects, but without them every JSON error aborts KRunner
+kde_enable_exceptions()
+
 add_subdirectory(src)
 # add_subdirectory(examples)
+if (BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
 
 # add clang-format target for all our real source files
 file(GLOB_RECURSE ALL_CLANG_FORMAT_SOURCE_FILES *.cpp *.h)

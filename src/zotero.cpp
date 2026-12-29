@@ -1,13 +1,9 @@
 #include "zotero.h"
+#include <QFile>
 #include <QFileInfo>
-#include <QRegularExpression>
 #include <QSqlError>
 #include <QSqlQuery>
-#include <QStandardPaths>
-#include <QUuid>
-#include <generator>
-#include <optional>
-#include "zotero_item.h"
+#include <stdexcept>
 
 Q_LOGGING_CATEGORY(KRunnerZoteroZotero, "krunner-zotero/zotero")
 
@@ -15,7 +11,7 @@ namespace ZoteroSQL
 {
 const auto query = QStringLiteral(R"(
         WITH _Authors AS (SELECT itemCreators.itemID as parentID,
-                                 (ifnull(creators.firstName, '') || ' ' || ifnull(creators.lastName, '')) as author
+                                 trim(ifnull(creators.firstName, '') || ' ' || ifnull(creators.lastName, '')) as author
                           FROM creators
                                    LEFT JOIN itemCreators ON creators.creatorID = itemCreators.creatorID
                                    LEFT JOIN creatorTypes ON itemCreators.creatorTypeID = creatorTypes.creatorTypeID
@@ -32,7 +28,8 @@ const auto query = QStringLiteral(R"(
                                     LEFT JOIN fields ON itemData.fieldID = fields.fieldID
                                     LEFT JOIN itemDataValues ON itemData.valueID = itemDataValues.valueID
                            GROUP BY itemData.itemID),
-             _Attachments AS (SELECT itemAttachments.parentItemID AS parentID,
+             _Attachments AS (SELECT itemAttachments.itemID       AS itemID,
+                                    itemAttachments.parentItemID AS parentID,
                                      items.key                    AS key,
                                      itemAttachments.path         AS path,
                                      itemAttachments.contentType  AS contentType,
@@ -56,6 +53,7 @@ const auto query = QStringLiteral(R"(
                                          ) AS attachment_list
                                   from _Attachments
                                   WHERE (path is NOT NULL and contentType is NOT NULL and key is NOT NULL)
+                                    AND itemID NOT IN (SELECT itemID FROM deletedItems)
                                   GROUP BY _Attachments.parentID),
              _ItemCollections AS (SELECT collectionItems.itemID                       AS parentID,
                                          json_group_array(collections.collectionName) AS collections
@@ -65,6 +63,7 @@ const auto query = QStringLiteral(R"(
              _ItemNotes AS (SELECT itemNotes.parentItemID           AS parentID,
                                    json_group_array(itemNotes.note) AS note
                             FROM itemNotes
+                            WHERE itemNotes.itemID NOT IN (SELECT itemID FROM deletedItems)
                             GROUP BY itemNotes.parentItemID),
              _ItemTags AS (SELECT itemTags.itemID AS parentID, json_group_array(tags.name) AS tags
                            FROM tags
@@ -73,6 +72,7 @@ const auto query = QStringLiteral(R"(
         SELECT items.itemID                                     AS id,
                items.dateModified                               AS modified,
                items.key                                        AS key,
+               coalesce(groups.groupID, 0)                      AS groupID,
                coalesce(_ItemAttachments.attachment_list, '[]') AS attachments,
                coalesce(_ItemCollections.collections, '[]')     AS collections,
                coalesce(_ItemMeta.meta, '{}')                   AS meta,
@@ -82,6 +82,7 @@ const auto query = QStringLiteral(R"(
         FROM items
                  LEFT JOIN itemTypes ON items.itemTypeID = itemTypes.itemTypeID
                  LEFT JOIN deletedItems ON items.itemID = deletedItems.itemID
+                 LEFT JOIN groups ON items.libraryID = groups.libraryID
                  LEFT JOIN _ItemMeta ON items.itemID = _ItemMeta.parentID
                  LEFT JOIN _ItemAttachments ON items.itemID = _ItemAttachments.parentID
                  LEFT JOIN _ItemCollections ON items.itemID = _ItemCollections.parentID
@@ -90,117 +91,106 @@ const auto query = QStringLiteral(R"(
                  LEFT JOIN _ItemTags ON items.itemID = _ItemTags.parentID
         WHERE itemTypes.typeName NOT IN ('attachment', 'annotation', 'note')
           AND deletedItems.dateDeleted IS NULL
-        )");
-const auto selectItemsByLastModified = query + QStringLiteral(" AND items.dateModified > ?");
-const auto selectMetadataByID = QStringLiteral(R"(
-            SELECT  fields.fieldName AS name,
-                    itemDataValues.value AS value
-                FROM itemData
-                LEFT JOIN fields
-                    ON itemData.fieldID = fields.fieldID
-                LEFT JOIN itemDataValues
-                    ON itemData.valueID = itemDataValues.valueID
-                WHERE itemData.itemID = ?
-            )");
-const auto queryByLastModified = query + QStringLiteral(" AND items.dateModified > ?");
-// const auto queryValidIDs = QStringLiteral(R"(
-//         SELECT json_group_array(items.itemID) AS id
-//         FROM items
-//                  LEFT JOIN itemTypes ON items.itemTypeID = itemTypes.itemTypeID
-//                  LEFT JOIN deletedItems ON items.itemID = deletedItems.itemID
-//         WHERE itemTypes.typeName NOT IN ('attachment', 'annotation', 'note')
-//           AND deletedItems.dateDeleted IS NULL;
-//         )");
-const auto queryValidKeys = QStringLiteral(R"(
-        SELECT json_group_array(items.key) AS key
-        FROM items
-                 LEFT JOIN itemTypes ON items.itemTypeID = itemTypes.itemTypeID
-                 LEFT JOIN deletedItems ON items.itemID = deletedItems.itemID
-        WHERE itemTypes.typeName NOT IN ('attachment', 'annotation', 'note')
-          AND deletedItems.dateDeleted IS NULL;
+          AND items.itemID NOT IN (SELECT itemID FROM feedItems)
         )");
 } // namespace ZoteroSQL
 
-QDateTime Zotero::lastModified() const { return QFileInfo(m_dbPath).lastModified(); }
-
-std::vector<std::string> Zotero::validKeys() const
+namespace
 {
-    std::vector<std::string> keys;
-    const auto dbConnectionId = QUuid::createUuid().toString();
-    const QString dbCopyPath = QStandardPaths::writableLocation(QStandardPaths::TempLocation) + QStringLiteral("/krunner_zotero_%1.sqlite").arg(dbConnectionId);
-    if (QFile::exists(dbCopyPath))
-        QFile::remove(dbCopyPath);
-    QFile::copy(m_dbPath, dbCopyPath);
+// Zotero >= 10 keeps recent changes in the write-ahead log (-wal), older versions use a rollback journal
+const std::array fileSuffixes = {QString(), QStringLiteral("-wal"), QStringLiteral("-journal")};
 
-    {
-        auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), dbConnectionId);
-        db.setDatabaseName(dbCopyPath);
-        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
-        if (!db.open()) {
-            qCCritical(KRunnerZoteroZotero) << "Failed to open Zotero database: " << db.lastError().text();
-        }
-        QSqlQuery query(db);
-        if (!query.exec(ZoteroSQL::queryValidKeys)) {
-            qCCritical(KRunnerZoteroZotero) << "Failed to query valid IDs: " << query.lastError().text();
-        }
-        if (query.next()) {
-            auto jsonString = query.value(QStringLiteral("key")).toString().toStdString();
-            keys = json::parse(jsonString).get<std::vector<std::string>>();
-        }
-    }
-    QSqlDatabase::removeDatabase(dbConnectionId);
-    QFile::remove(dbCopyPath);
-    return keys;
+// Values are not necessarily strings, as the column in Zotero's database has no type
+std::string toString(const json &value)
+{
+    if (value.is_null())
+        return {};
+    return value.is_string() ? value.get<std::string>() : value.dump();
 }
 
-std::generator<const ZoteroItem &&> Zotero::items(const std::optional<const QDateTime> &lastModified) const
+std::vector<std::string> toStrings(const json &array)
 {
-    const auto dbConnectionId = QUuid::createUuid().toString();
-    const QString dbCopyPath = QStandardPaths::writableLocation(QStandardPaths::TempLocation) + QStringLiteral("/krunner_zotero_%1.sqlite").arg(dbConnectionId);
-    if (QFile::exists(dbCopyPath))
-        QFile::remove(dbCopyPath);
-    QFile::copy(m_dbPath, dbCopyPath);
-    {
-        auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), dbConnectionId);
-        db.setDatabaseName(dbCopyPath);
-        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
-        if (!db.open()) {
-            qCCritical(KRunnerZoteroZotero) << "Failed to open Zotero database: " << db.lastError().text();
-            QFile::remove(dbCopyPath);
-            QSqlDatabase::removeDatabase(dbConnectionId);
-            co_return;
-        }
-        QSqlQuery query(db);
-        bool queryResult;
-        if (lastModified.has_value()) {
-            query.prepare(ZoteroSQL::queryByLastModified);
-            const auto lastModifiedStr = lastModified.value().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
-            query.addBindValue(lastModifiedStr);
-            queryResult = query.exec();
-        } else {
-            query.clear();
-            queryResult = query.exec(ZoteroSQL::query);
-        }
+    std::vector<std::string> strings;
+    for (const auto &value : array)
+        strings.push_back(toString(value));
+    return strings;
+}
 
-        if (!queryResult) {
-            qCCritical(KRunnerZoteroZotero) << "Failed to query items:" << query.lastError().text();
-            qCCritical(KRunnerZoteroZotero) << "Query: " << query.lastQuery();
-        }
-
-        while (query.next()) {
-            ZoteroItem item{.id = query.value(QStringLiteral("id")).toInt(),
-                            .key = query.value(QStringLiteral("key")).toString().toStdString(),
-                            .modified = query.value(QStringLiteral("modified")).toString().toStdString(),
-                            .meta = json::parse(query.value(QStringLiteral("meta")).toString().toStdString()),
-                            .attachments = json::parse(query.value(QStringLiteral("attachments")).toString().toStdString()).get<std::vector<Attachment>>(),
-                            .collections = json::parse(query.value(QStringLiteral("collections")).toString().toStdString()).get<std::vector<std::string>>(),
-                            .note = json::parse(query.value(QStringLiteral("note")).toString().toStdString()).get<std::vector<std::string>>(),
-                            .tags = json::parse(query.value(QStringLiteral("tags")).toString().toStdString()).get<std::vector<std::string>>(),
-                            .authors = json::parse(query.value(QStringLiteral("authors")).toString().toStdString()).get<std::vector<std::string>>()};
-            co_yield std::move(item);
-        }
+ZoteroItem toItem(const QSqlQuery &query)
+{
+    const auto text = [&query](const QString &column) { return query.value(column).toString().toStdString(); };
+    ZoteroItem item{.id = query.value(QStringLiteral("id")).toInt(),
+                    .key = text(QStringLiteral("key")),
+                    .modified = text(QStringLiteral("modified")),
+                    .groupID = query.value(QStringLiteral("groupID")).toInt(),
+                    .collections = toStrings(json::parse(text(QStringLiteral("collections")))),
+                    .note = toStrings(json::parse(text(QStringLiteral("note")))),
+                    .tags = toStrings(json::parse(text(QStringLiteral("tags")))),
+                    .authors = toStrings(json::parse(text(QStringLiteral("authors"))))};
+    const auto meta = json::parse(text(QStringLiteral("meta")));
+    for (const auto &[field, value] : meta.items())
+        item.meta[field] = toString(value);
+    const auto attachments = json::parse(text(QStringLiteral("attachments")));
+    for (const auto &attachment : attachments) {
+        const auto field = [&attachment](const char *name) { return toString(attachment.value(name, json())); };
+        item.attachments.push_back({.key = field("key"),
+                                    .path = field("path"),
+                                    .title = field("title"),
+                                    .url = field("url"),
+                                    .contentType = field("contentType")});
     }
+    return item;
+}
+} // namespace
 
-    QSqlDatabase::removeDatabase(dbConnectionId);
-    QFile::remove(dbCopyPath);
+QString Zotero::state() const
+{
+    QString state = m_dbPath;
+    for (const auto &suffix : fileSuffixes) {
+        const QFileInfo file(m_dbPath + suffix);
+        state += file.exists() ? QStringLiteral("|%1,%2").arg(file.size()).arg(file.lastModified().toMSecsSinceEpoch()) : QStringLiteral("|");
+    }
+    return state;
+}
+
+std::unique_ptr<ZoteroSnapshot> Zotero::snapshot() const
+{
+    if (!QFile::exists(m_dbPath)) {
+        qCWarning(KRunnerZoteroZotero) << "No Zotero database at" << m_dbPath;
+        return nullptr;
+    }
+    // If Zotero writes while the files are copied, the copy may be inconsistent
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        auto dir = std::make_unique<QTemporaryDir>();
+        const auto copyPath = dir->filePath(QStringLiteral("zotero.sqlite"));
+        const auto stateBefore = state();
+        bool copied = dir->isValid();
+        for (const auto &suffix : fileSuffixes)
+            copied = copied && (!QFile::exists(m_dbPath + suffix) || QFile::copy(m_dbPath + suffix, copyPath + suffix));
+        if (copied && state() == stateBefore)
+            return std::unique_ptr<ZoteroSnapshot>(new ZoteroSnapshot(std::move(dir), copyPath, stateBefore));
+    }
+    qCWarning(KRunnerZoteroZotero) << "Failed to copy the Zotero database, it is being written to or the disk is full";
+    return nullptr;
+}
+
+std::generator<const ZoteroItem &&> ZoteroSnapshot::items()
+{
+    QSqlQuery query(m_connection.db());
+    query.setForwardOnly(true);
+    if (!query.exec(ZoteroSQL::query))
+        throw std::runtime_error("Failed to query items: " + query.lastError().text().toStdString());
+
+    while (query.next()) {
+        std::optional<ZoteroItem> item;
+        try {
+            item = toItem(query);
+        } catch (const json::exception &e) {
+            qCWarning(KRunnerZoteroZotero) << "Skipping unreadable item" << query.value(QStringLiteral("key")).toString() << e.what();
+        }
+        if (item)
+            co_yield std::move(*item);
+    }
+    if (query.lastError().isValid())
+        throw std::runtime_error("Failed to read items: " + query.lastError().text().toStdString());
 }

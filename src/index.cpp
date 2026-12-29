@@ -1,13 +1,15 @@
 #include "index.h"
 
-#include <QFileInfo>
-
-#include "zotero.h"
-
-#include <QString>
+#include <QFile>
 #include <QSqlError>
 #include <QSqlQuery>
-#include <QUuid>
+#include <QString>
+#include <algorithm>
+#include <sstream>
+#include <unordered_set>
+
+#include "connection.h"
+#include "zotero.h"
 
 
 Q_LOGGING_CATEGORY(KRunnerZoteroIndex, "krunner-zotero/index")
@@ -15,7 +17,7 @@ Q_LOGGING_CATEGORY(KRunnerZoteroIndex, "krunner-zotero/index")
 
 using json = nlohmann::json;
 
-constexpr int DB_VERSION = 1;
+constexpr int DB_VERSION = 2;
 
 template <typename T>
 std::string join(const std::vector<T>& vec, const char sep = ' ')
@@ -35,7 +37,11 @@ std::string join(const std::vector<T>& vec, const char sep = ' ')
 
 namespace IndexSQL
 {
-const std::array createTables = {QStringLiteral(R"(
+// The rowid of `search` and the id of `data` are Zotero's itemID, as keys are only unique within a library
+const std::array createTables = {QStringLiteral("DROP TABLE IF EXISTS data"),
+                                 QStringLiteral("DROP TABLE IF EXISTS dbinfo"),
+                                 QStringLiteral("DROP TABLE IF EXISTS search"),
+                                 QStringLiteral(R"(
         CREATE VIRTUAL TABLE search USING fts5(
             key,
             title,
@@ -48,143 +54,85 @@ const std::array createTables = {QStringLiteral(R"(
             notes,
             abstract,
             publisher
-        );
+        )
         )"),
-                                 QStringLiteral(R"(
-        CREATE TABLE data (
-            key TEXT PRIMARY KEY NOT NULL,
-            obj TEXT DEFAULT "{}"
-        );
-        )"),
-                                 QStringLiteral(R"(
-        CREATE TABLE dbinfo (
-            key TEXT PRIMARY KEY NOT NULL,
-            value TEXT NOT NULL
-        );
-        )"),
-                                 QStringLiteral("INSERT INTO dbinfo VALUES('version', %1);").arg(DB_VERSION)};
-const auto getVersion = QStringLiteral("SELECT value AS version FROM dbinfo WHERE key = 'version'");
-const std::array reset = {QStringLiteral("DROP TABLE IF EXISTS `data`;"),
-                          QStringLiteral("DROP TABLE IF EXISTS `dbinfo`;"),
-                          QStringLiteral("DROP TABLE IF EXISTS `search`;"),
-                          QStringLiteral("VACUUM;"),
-                          QStringLiteral("PRAGMA INTEGRITY_CHECK;")};
+                                 QStringLiteral("CREATE TABLE data (id INTEGER PRIMARY KEY, obj TEXT NOT NULL)"),
+                                 QStringLiteral("CREATE TABLE dbinfo (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"),
+                                 QStringLiteral("INSERT INTO dbinfo VALUES('version', %1)").arg(DB_VERSION)};
+const auto getInfo = QStringLiteral("SELECT value FROM dbinfo WHERE key = ?");
+const auto setInfo = QStringLiteral("INSERT OR REPLACE INTO dbinfo (key, value) VALUES(?, ?)");
 const auto insertOrReplaceSearch = QStringLiteral(
     "INSERT OR REPLACE "
     "INTO search (rowid, key, title, shortTitle, doi, year, authors, tags, collections, notes, abstract, publisher) "
-    "VALUES(:rowid, :key, :title, :shortTitle, :doi, :year, :authors, :tags, :collections, :notes, :abstract, :publisher);");
-const auto insertOrReplaceData = QStringLiteral("INSERT OR REPLACE INTO data (key, obj) VALUES(:key, :obj);");
+    "VALUES(:rowid, :key, :title, :shortTitle, :doi, :year, :authors, :tags, :collections, :notes, :abstract, :publisher)");
+const auto insertOrReplaceData = QStringLiteral("INSERT OR REPLACE INTO data (id, obj) VALUES(?, ?)");
 const auto search = QStringLiteral(
-    "SELECT rowid, *, bm25(search, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.7, 0.5, 0.4, 0.4, 0.4) "
-    "AS score FROM search WHERE search MATCH ? "
+    "SELECT data.obj, bm25(search, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.7, 0.5, 0.4, 0.4, 0.4) AS score "
+    "FROM search JOIN data ON data.id = search.rowid WHERE search MATCH ? "
     "ORDER BY score LIMIT 10");
-const auto selectData = QStringLiteral("SELECT obj FROM data WHERE key = ?");
-const auto deleteKeysNotInSearch = QStringLiteral("DELETE FROM search WHERE key NOT IN (%1);");
-const auto deleteKeysNotInData = QStringLiteral("DELETE FROM data WHERE key NOT IN (%1);");
-
+const auto selectIds = QStringLiteral("SELECT id FROM data");
+const auto selectData = QStringLiteral("SELECT obj FROM data WHERE id = ?");
+const auto deleteSearch = QStringLiteral("DELETE FROM search WHERE rowid = ?");
+const auto deleteData = QStringLiteral("DELETE FROM data WHERE id = ?");
+const auto sourceState = QStringLiteral("source");
 } // namespace IndexSQL
 
-
-bool Index::setup() const
+namespace
 {
-    /**
-    * @brief Setup the index database
-    *
-    * @return true if the database was (re-)created, false otherwise
-    */
-    qCDebug(KRunnerZoteroIndex()) << "Setting up index...";
-    bool do_update = false;
-    const auto connectionId = QUuid::createUuid().toString();
-    {
-        auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionId);
-        db.setDatabaseName(m_dbIndexPath);
-        if (!db.open())
-        {
-            qCCritical(KRunnerZoteroIndex) << "Failed to open Index database: " << db.lastError().text();
-            return false;
-        }
-
-        bool do_create_tables = true;
-
-        QSqlQuery versionQuery(db);
-        versionQuery.exec(IndexSQL::getVersion);
-        if (versionQuery.next())
-        {
-            if (versionQuery.value(QStringLiteral("version")).toInt() != DB_VERSION)
-            {
-                qCInfo(KRunnerZoteroIndex) << "Database version outdated, most recent version is: " << DB_VERSION <<
- " but is "
-                    << versionQuery.value(QStringLiteral("version")).toInt();
-
-                if (db.transaction())
-                {
-                    QSqlQuery resetQuery(db);
-                    for (const QString& statement : IndexSQL::reset)
-                    {
-                        resetQuery.exec(statement);
-                    }
-                    if (!db.commit())
-                    {
-                        qCCritical(KRunnerZoteroIndex) << "Failed to commit reset" << db.lastError().text();
-                        db.rollback();
-                        do_create_tables = false;
-                    }
-                    else
-                    {
-                        qCInfo(KRunnerZoteroIndex) << "Reset completed";
-                    }
-                }
-                else
-                {
-                    qCCritical(KRunnerZoteroIndex) << "Failed to start transaction" << db.lastError().text();
-                    do_create_tables = false;
-                }
-            }
-            else
-            {
-                do_create_tables = false;
-            }
-        }
-
-        if (do_create_tables)
-        {
-            qCInfo(KRunnerZoteroIndex) << "Creating tables...";
-            if (db.transaction())
-            {
-                QSqlQuery createQuery(db);
-                for (const QString& statement : IndexSQL::createTables)
-                {
-                    createQuery.exec(statement);
-                }
-                if (!db.commit())
-                {
-                    qCCritical(KRunnerZoteroIndex) << "Failed to commit create tables" << db.lastError().text();
-                    db.rollback();
-                }
-                else
-                {
-                    qCInfo(KRunnerZoteroIndex) << "Tables created";
-                    do_update = true;
-                }
-            }
-            else
-            {
-                qCCritical(KRunnerZoteroIndex) << "Failed to start transaction" << db.lastError().text();
-            }
-        }
-    }
-    QSqlDatabase::removeDatabase(connectionId);
-
-    if (do_update)
-        update(true);
-    return do_update;
+void check(const bool ok, const QSqlQuery &query)
+{
+    if (!ok)
+        throw std::runtime_error(query.lastError().text().toStdString());
 }
 
-QDateTime Index::last_modified() const { return QFileInfo(m_dbIndexPath).lastModified(); }
+void check(const bool ok, const QSqlDatabase &db)
+{
+    if (!ok)
+        throw std::runtime_error(db.lastError().text().toStdString());
+}
 
-bool Index::needs_update() const { return m_zotero.lastModified() > last_modified(); }
+/** Rolls back unless committed */
+class Transaction
+{
+public:
+    explicit Transaction(QSqlDatabase &db) : m_db(db) { check(m_db.transaction(), m_db); }
+    ~Transaction()
+    {
+        if (!m_committed)
+            m_db.rollback();
+    }
+    Q_DISABLE_COPY_MOVE(Transaction)
 
-QVariant getOrNull(const std::unordered_map<std::string, std::string>& m, const std::string& key)
+    void commit()
+    {
+        check(m_db.commit(), m_db);
+        m_committed = true;
+    }
+
+private:
+    QSqlDatabase &m_db;
+    bool m_committed = false;
+};
+
+QString getInfo(const QSqlDatabase &db, const QString &key)
+{
+    QSqlQuery query(db);
+    query.prepare(IndexSQL::getInfo);
+    query.addBindValue(key);
+    return query.exec() && query.next() ? query.value(0).toString() : QString();
+}
+
+bool isDamaged(const QString &path)
+{
+    Connection connection(path);
+    QSqlQuery query(connection.db());
+    if (query.exec(QStringLiteral("SELECT count(*) FROM sqlite_master")))
+        return false;
+    const auto code = query.lastError().nativeErrorCode();
+    return code == QStringLiteral("11") || code == QStringLiteral("26"); // SQLITE_CORRUPT, SQLITE_NOTADB
+}
+
+QVariant getOrNull(const std::unordered_map<std::string, std::string> &m, const std::string &key)
 {
     if (const auto it = m.find(key); it != m.end())
     {
@@ -193,175 +141,191 @@ QVariant getOrNull(const std::unordered_map<std::string, std::string>& m, const 
     return {};
 }
 
-void Index::update(const bool force) const
+void bindSearchValues(QSqlQuery &query, const ZoteroItem &item)
 {
-    if (!force && !needs_update())
+    std::vector<std::string> publishers;
+    for (const auto publisherKey : {"publisher", "journalAbbreviation", "conferenceName", "proceedingsTitle", "websiteTitle"})
     {
-        qCDebug(KRunnerZoteroIndex) << "Index is up to date.";
-        return;
+        if (const auto it = item.meta.find(publisherKey); it != item.meta.end())
+        {
+            publishers.emplace_back(it->second);
+        }
+    }
+    query.bindValue(QStringLiteral(":rowid"), item.id);
+    query.bindValue(QStringLiteral(":key"), QString::fromStdString(item.key));
+    query.bindValue(QStringLiteral(":title"), item.title());
+    query.bindValue(QStringLiteral(":shortTitle"), getOrNull(item.meta, "shortTitle"));
+    query.bindValue(QStringLiteral(":doi"), getOrNull(item.meta, "DOI"));
+    query.bindValue(QStringLiteral(":abstract"), getOrNull(item.meta, "abstractNote"));
+    query.bindValue(QStringLiteral(":year"), item.year());
+    query.bindValue(QStringLiteral(":publisher"), QString::fromStdString(join(publishers)));
+    query.bindValue(QStringLiteral(":authors"), QString::fromStdString(join(item.authors)));
+    query.bindValue(QStringLiteral(":tags"), QString::fromStdString(join(item.tags)));
+    query.bindValue(QStringLiteral(":collections"), QString::fromStdString(join(item.collections)));
+    query.bindValue(QStringLiteral(":notes"), QString::fromStdString(join(item.note)));
+}
+
+/** Matches items that contain all words, in any order and field. Words may be incomplete, as results are shown while typing. */
+QString toMatchExpression(const QString &needle)
+{
+    const auto quote = [](QString text) { return QStringLiteral("\"%1\" *").arg(text.replace(QStringLiteral("\""), QStringLiteral("\"\""))); };
+    QStringList words;
+    for (const auto &word : needle.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts))
+    {
+        // Lone punctuation is not indexed
+        if (std::ranges::any_of(word, [](const QChar c) { return c.isLetterOrNumber() || c.isSurrogate(); }))
+            words << quote(word);
+    }
+    // Searching for the whole text as well ranks items higher that contain the words next to each other
+    return words.size() > 1 ? QStringLiteral("%1 OR (%2)").arg(quote(needle), words.join(QLatin1Char(' '))) : quote(needle);
+}
+
+void synchronize(QSqlDatabase &db, ZoteroSnapshot &snapshot)
+{
+    Transaction transaction(db);
+
+    std::unordered_set<int> removedIds;
+    {
+        QSqlQuery query(db);
+        check(query.exec(IndexSQL::selectIds), query);
+        while (query.next())
+            removedIds.insert(query.value(0).toInt());
     }
 
-    qCInfo(KRunnerZoteroIndex) << "Updating index...";
-    qCDebug(KRunnerZoteroIndex()) << "Last update of index: " << last_modified().toString();
-    qCDebug(KRunnerZoteroIndex()) << "Last update of Zotero: " << m_zotero.lastModified().toString();
-    const auto connectionId = QUuid::createUuid().toString();
+    QSqlQuery selectData(db), replaceSearch(db), replaceData(db);
+    check(selectData.prepare(IndexSQL::selectData), selectData);
+    check(replaceSearch.prepare(IndexSQL::insertOrReplaceSearch), replaceSearch);
+    check(replaceData.prepare(IndexSQL::insertOrReplaceData), replaceData);
+
+    // Zotero's timestamps do not cover all changes, so compare the items themselves
+    int changed = 0;
+    for (const ZoteroItem &&item : snapshot.items())
     {
-        auto db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionId);
-        db.setDatabaseName(m_dbIndexPath);
-        if (!db.open())
+        const bool known = removedIds.erase(item.id) > 0;
+        const auto obj = QString::fromStdString(json(item).dump());
+        if (known)
         {
-            qCCritical(KRunnerZoteroIndex) << "Failed to open Index database: " << db.lastError().text();
+            selectData.bindValue(0, item.id);
+            check(selectData.exec(), selectData);
+            const bool unchanged = selectData.next() && selectData.value(0).toString() == obj;
+            selectData.finish();
+            if (unchanged)
+                continue;
+        }
+        bindSearchValues(replaceSearch, item);
+        check(replaceSearch.exec(), replaceSearch);
+        replaceData.bindValue(0, item.id);
+        replaceData.bindValue(1, obj);
+        check(replaceData.exec(), replaceData);
+        ++changed;
+    }
+
+    for (const auto &statement : {IndexSQL::deleteSearch, IndexSQL::deleteData})
+    {
+        QSqlQuery query(db);
+        check(query.prepare(statement), query);
+        for (const int id : removedIds)
+        {
+            query.bindValue(0, id);
+            check(query.exec(), query);
+        }
+    }
+
+    QSqlQuery setInfo(db);
+    setInfo.prepare(IndexSQL::setInfo);
+    setInfo.addBindValue(IndexSQL::sourceState);
+    setInfo.addBindValue(snapshot.state());
+    check(setInfo.exec(), setInfo);
+
+    transaction.commit();
+    qCInfo(KRunnerZoteroIndex) << "Index updated," << changed << "item(s) added or changed," << removedIds.size() << "removed";
+}
+} // namespace
+
+
+bool Index::setup() const
+{
+    qCDebug(KRunnerZoteroIndex) << "Setting up index...";
+    if (isDamaged(m_dbIndexPath))
+    {
+        qCWarning(KRunnerZoteroIndex) << "Index is damaged, creating a new one";
+        QFile::remove(m_dbIndexPath);
+    }
+    try
+    {
+        Connection connection(m_dbIndexPath);
+        auto &db = connection.db();
+        check(db.isOpen(), db);
+        if (getInfo(db, QStringLiteral("version")) == QString::number(DB_VERSION))
+            return false;
+
+        qCInfo(KRunnerZoteroIndex) << "Creating tables...";
+        Transaction transaction(db);
+        for (const QString &statement : IndexSQL::createTables)
+        {
+            QSqlQuery query(db);
+            check(query.exec(statement), query);
+        }
+        transaction.commit();
+    }
+    catch (const std::exception &e)
+    {
+        qCCritical(KRunnerZoteroIndex) << "Failed to create index:" << e.what();
+        return false;
+    }
+    update();
+    return true;
+}
+
+void Index::update() const
+{
+    try
+    {
+        Connection connection(m_dbIndexPath);
+        auto &db = connection.db();
+        check(db.isOpen(), db);
+        if (getInfo(db, IndexSQL::sourceState) == m_zotero.state())
+        {
+            qCDebug(KRunnerZoteroIndex) << "Index is up to date.";
             return;
         }
-
-        QDateTime last_modified_dt;
-        if (force) {
-            // earliest date possible, so all items are returned
-            last_modified_dt = QDateTime(QDate(1970, 1, 1), QTime(0, 0));
-        } else {
-            last_modified_dt = last_modified();
-        }
-
-        for (const ZoteroItem &&item : m_zotero.items(last_modified_dt)) {
-            if (db.transaction())
-            {
-                QSqlQuery metaQuery(db);
-                metaQuery.prepare(IndexSQL::insertOrReplaceSearch);
-
-                metaQuery.bindValue(QStringLiteral(":rowid"), item.id);
-                metaQuery.bindValue(QStringLiteral(":key"), QString::fromStdString(item.key));
-                metaQuery.bindValue(QStringLiteral(":title"), getOrNull(item.meta, "title"));
-                metaQuery.bindValue(QStringLiteral(":shortTitle"), getOrNull(item.meta, "shortTitle"));
-                metaQuery.bindValue(QStringLiteral(":doi"), getOrNull(item.meta, "DOI"));
-                metaQuery.bindValue(QStringLiteral(":abstract"), getOrNull(item.meta, "abstractNote"));
-                metaQuery.bindValue(QStringLiteral(":year"), item.year());
-                std::vector<std::string> publishers;
-                for (const auto publisherKey : {
-                         "publisher", "journalAbbreviation", "conferenceName",
-                         "proceedingsTitle", "websiteTitle"
-                     })
-                {
-                    if (const auto it = item.meta.find(publisherKey); it != item.meta.end())
-                    {
-                        publishers.emplace_back(it->second);
-                    }
-                }
-                metaQuery.bindValue(QStringLiteral(":publisher"), QString::fromStdString(join(publishers)));
-                metaQuery.bindValue(QStringLiteral(":authors"), QString::fromStdString(join(item.authors)));
-                metaQuery.bindValue(QStringLiteral(":tags"), QString::fromStdString(join(item.tags)));
-                metaQuery.bindValue(QStringLiteral(":collections"), QString::fromStdString(join(item.collections)));
-                metaQuery.bindValue(QStringLiteral(":notes"), QString::fromStdString(join(item.note)));
-
-                if (!metaQuery.exec())
-                {
-                    qCCritical(KRunnerZoteroIndex) << "Failed to insert or replace item in Index (meta): " << metaQuery.lastError().text();
-                    db.rollback();
-                    metaQuery.finish();
-                    continue;
-                }
-                metaQuery.finish();
-
-                QSqlQuery dataQuery(db);
-                dataQuery.prepare(IndexSQL::insertOrReplaceData);
-                dataQuery.bindValue(QStringLiteral(":key"), QString::fromStdString(item.key));
-                json j = item;
-                dataQuery.bindValue(QStringLiteral(":obj"), QString::fromStdString(j.dump()));
-                if (!dataQuery.exec() || !db.commit())
-                {
-                    qCCritical(KRunnerZoteroIndex) << "Failed to insert or replace data in Index (data): " << dataQuery.lastError().text();
-                    db.rollback();
-                    dataQuery.finish();
-                    continue;
-                }
-                dataQuery.finish();
-                qCDebug(KRunnerZoteroIndex) << "Inserted item " << item.id << item.key;
-            }
-            else
-            {
-                qCCritical(KRunnerZoteroIndex) << "Failed to start transaction: " << db.lastError().text();
-            }
-        }
-
-        if (const auto validKeys = m_zotero.validKeys(); validKeys.empty()) {
-            qCWarning(KRunnerZoteroIndex) << "Failed to get valid IDs or Zotero database empty.";
-        } else {
-            // add double quotes around each key
-            std::vector<std::string> quotedKeys;
-            quotedKeys.reserve(validKeys.size());
-            for (const auto &key : validKeys) {
-                quotedKeys.push_back('"' + key + '"');
-            }
-
-            if (QSqlQuery deleteQuerySearch(db); !deleteQuerySearch.exec(IndexSQL::deleteKeysNotInSearch.arg(QString::fromStdString(join(quotedKeys, ','))))) {
-                qCCritical(KRunnerZoteroIndex) << "Failed to delete invalid IDs: " << deleteQuerySearch.lastError().text();
-            } else {
-                qCDebug(KRunnerZoteroIndex) << "Deleted " << deleteQuerySearch.numRowsAffected() << " record(s) from search table.";
-            }
-            if (QSqlQuery deleteQueryData(db); !deleteQueryData.exec(IndexSQL::deleteKeysNotInData.arg(QString::fromStdString(join(quotedKeys, ','))))) {
-                qCCritical(KRunnerZoteroIndex) << "Failed to delete invalid IDs: " << deleteQueryData.lastError().text();
-            } else {
-                qCDebug(KRunnerZoteroIndex) << "Deleted " << deleteQueryData.numRowsAffected() << " record(s) from data table.";
-            }
-        }
+        if (const auto snapshot = m_zotero.snapshot())
+            synchronize(db, *snapshot);
     }
-    QSqlDatabase::removeDatabase(connectionId);
-    qCDebug(KRunnerZoteroIndex) << "Index successfully updated";
+    catch (const std::exception &e)
+    {
+        // Keep the old index, the next update tries again
+        qCCritical(KRunnerZoteroIndex) << "Failed to update index:" << e.what();
+    }
 }
 
 std::vector<std::pair<ZoteroItem, float>> Index::search(QString&& needle) const
 {
-    const auto connectionId = QUuid::createUuid().toString();
-
-    // escape all double quotes in needle
-    needle.replace(QStringLiteral("\""), QStringLiteral("\"\""));
-    needle.prepend(QStringLiteral("\""));
-    needle.append(QStringLiteral("\""));
     std::vector<std::pair<ZoteroItem, float>> result;
+    Connection connection(m_dbIndexPath, QStringLiteral("QSQLITE_OPEN_READONLY"));
+    if (!connection.db().isOpen())
     {
-        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionId);
-        db.setDatabaseName(m_dbIndexPath);
-        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
-        if (!db.open())
+        qCCritical(KRunnerZoteroIndex) << "Failed to open Index database: " << connection.db().lastError().text();
+        return result;
+    }
+    QSqlQuery query(connection.db());
+    query.prepare(IndexSQL::search);
+    query.addBindValue(toMatchExpression(needle));
+    if (!query.exec())
+    {
+        qCCritical(KRunnerZoteroIndex) << "Failed to search Index: " << query.lastError().text();
+        return result;
+    }
+    while (query.next())
+    {
+        try
         {
-            qCCritical(KRunnerZoteroIndex) << "Failed to open Index database: " << db.lastError().text();
-            return {};
+            result.emplace_back(json::parse(query.value(0).toString().toStdString()).get<ZoteroItem>(), query.value(1).toFloat());
         }
-        QSqlQuery query(db);
-        query.prepare(IndexSQL::search);
-        query.addBindValue(needle);
-        if (!query.exec())
+        catch (const json::exception &e)
         {
-            qCCritical(KRunnerZoteroIndex) << "Failed to search Index: " << query.lastError().text();
-            qCCritical(KRunnerZoteroIndex) << "with query" << query.lastQuery();
-            return {};
-        }
-
-        while (query.next())
-        {
-            const auto key = query.value(QStringLiteral("key")).toString();
-            const auto score = query.value(QStringLiteral("score")).toFloat();
-            QSqlQuery dataQuery(db);
-            dataQuery.prepare(IndexSQL::selectData);
-            dataQuery.addBindValue(key);
-            dataQuery.exec();
-            if (!dataQuery.exec())
-            {
-                qCCritical(KRunnerZoteroIndex) << "Failed to get data for item " << key << ": " << dataQuery.lastError().text();
-                continue;
-            }
-            if (dataQuery.next())
-            {
-                const std::string data = dataQuery.value(QStringLiteral("obj")).toString().toStdString();
-                const ZoteroItem item = json::parse(data).get<ZoteroItem>();
-                result.emplace_back(item, score);
-            }
-            else
-            {
-                qCDebug(KRunnerZoteroIndex) << "Failed to get data for item " << key << ": no data";
-            }
+            qCWarning(KRunnerZoteroIndex) << "Skipping unreadable item in index:" << e.what();
         }
     }
-
-    QSqlDatabase::removeDatabase(connectionId);
     return result;
 }
