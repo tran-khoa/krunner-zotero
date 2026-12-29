@@ -1,0 +1,54 @@
+# Uploads the zip of a GitHub release to the KDE Store. Runs after each release,
+# or by hand: Actions -> KDE Store -> Run workflow.
+name: KDE Store
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      dry-run:
+        type: boolean
+        default: false
+    secrets:
+      OPENDESKTOP_USERNAME:
+        required: false
+      OPENDESKTOP_PASSWORD:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to upload, e.g. v0.2.1
+        type: string
+        required: true
+      dry-run:
+        description: Only show what would change
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      STORE_USERNAME: ${{ secrets.OPENDESKTOP_USERNAME }}
+    steps:
+    - uses: actions/checkout@v6
+
+    # Unofficial: the store has no upload API, so this logs in with the account password
+    - name: Publish to KDE Store
+      if: env.STORE_USERNAME != ''
+      uses: ./.github/actions/opendesktop-publish
+      with:
+        product-id: 2218889
+        username: ${{ secrets.OPENDESKTOP_USERNAME }}
+        password: ${{ secrets.OPENDESKTOP_PASSWORD }}
+        release: ${{ inputs.tag }}
+        release-assets: krunner-zotero-*.zip
+        # Older files stay on the page, but KRunner only offers the new one
+        archive-previous: all
+        archive-method: ocs-incompatible
+        dry-run: ${{ inputs.dry-run }}

@@ -1,0 +1,123 @@
+name: Publish to KDE Store, Pling and AppImageHub
+description: Publish releases to the KDE Store, Pling and AppImageHub - files, file tags, changelog and version
+author: LabyStudio
+branding:
+  icon: upload-cloud
+  color: blue
+
+inputs:
+  product-id:
+    description: The product's id (the number in https://store.kde.org/p/<id>/) or its URL.
+    required: true
+  username:
+    description: E-mail or username of the opendesktop.org account that owns the product. Pass it from a secret.
+    required: false
+  password:
+    description: Password of that account. Pass it from a secret.
+    required: false
+  version:
+    description: Sets the product's Version field (a leading v is dropped). With release, defaults to the release's tag. Empty leaves it alone.
+    required: false
+  release:
+    description: "Publish a GitHub release: its Linux assets (package type and architecture detected from the file names), its tag as the version and its notes as the changelog. auto = the release or tag that triggered the run, else the latest release; or latest, or a tag name."
+    required: false
+  release-assets:
+    description: "Which release assets to publish, one glob per line with optional line options, ! to exclude. Default: every asset that is a Linux download (AppImage, .deb, .rpm, Flatpak, Snap, Arch package, archives); macOS/Windows builds, checksums and update metadata are left out."
+    required: false
+  release-notes:
+    description: Use the release notes as the changelog entry when changelog is not set.
+    required: false
+    default: "true"
+  repository:
+    description: Repository of the release (owner/name).
+    required: false
+    default: ${{ github.repository }}
+  github-token:
+    description: Token to read the release and download its assets.
+    required: false
+    default: ${{ github.token }}
+  files:
+    description: "Files to upload, one path or glob per line, optionally followed by options for that line: dist/*.deb package-type=debian architecture=x86_64 description=\"...\". Lines starting with ! exclude files."
+    required: false
+  urls:
+    description: Download links to add, one URL per line (the edit page's "add an URL here"), with the same line options as files plus name=.
+    required: false
+  link-name:
+    description: File name shown for the link, when urls has exactly one entry. Default is the last part of the URL.
+    required: false
+  file-version:
+    description: Version of the new files. Defaults to version. Lines can set their own with version=.
+    required: false
+  file-description:
+    description: Description of the new files (at most 140 characters).
+    required: false
+  package-type:
+    description: Package type of the new files, by name or tag id (appimage, debian, opensuse, redhat, arch, flatpak, snap, source).
+    required: false
+  architecture:
+    description: Architecture(s) of the new files, by name or tag id, comma separated (x86_64, arm64).
+    required: false
+  release-channel:
+    description: Release channel of the new files, by name or tag id (stable, beta, git).
+    required: false
+  devices:
+    description: Device(s) of the new files, by name or tag id, comma separated (desktop).
+    required: false
+  ocs-compatible:
+    description: Sets "OCS compatible" on the new files (whether apps such as Get New Stuff offer them). Empty leaves the site's default.
+    required: false
+  archive-previous:
+    description: "Which of the files that were on the product before this run to archive: none, replaced (same name as a new file apart from version numbers), same-name, matching (archive-pattern) or all."
+    required: false
+    default: none
+  archive-pattern:
+    description: Regular expression for file names, used with archive-previous matching.
+    required: false
+  archive-method:
+    description: "How to archive: delete (the edit page's delete; the site keeps the file archived with its download count) or ocs-incompatible (stays on the page, apps stop offering it)."
+    required: false
+    default: delete
+  skip-existing:
+    description: Don't upload a file again when the product already has one with the same name and size (or the same link). Makes reruns safe.
+    required: false
+    default: "true"
+  changelog:
+    description: Text of a changelog entry. An entry with the same title is updated instead of added.
+    required: false
+  changelog-file:
+    description: File with the changelog text, instead of changelog.
+    required: false
+  changelog-title:
+    description: Title of the changelog entry. Defaults to version.
+    required: false
+  dry-run:
+    description: Signs in and reads the product, but changes nothing; prints what it would do. Without credentials it only checks the inputs.
+    required: false
+    default: "false"
+  summary:
+    description: Write a summary of the run to the job summary.
+    required: false
+    default: "true"
+  base-url:
+    description: The site to talk to. All opendesktop stores share www.opendesktop.org.
+    required: false
+    default: https://www.opendesktop.org
+  user-agent:
+    description: User-Agent to send. It must name the tool; the site challenges browser agents and blocks curl's.
+    required: false
+
+outputs:
+  product-url:
+    description: URL of the product.
+  file-ids:
+    description: JSON array of the ids of the files this run published (uploaded, linked or already there).
+  files:
+    description: 'JSON array of {"id", "name", "action"} for those files; action is uploaded, linked or kept.'
+  archived-file-ids:
+    description: JSON array of the ids of the files archived.
+  previous-version:
+    description: The product's Version field before this run.
+
+runs:
+  using: node24
+  main: src/main.js

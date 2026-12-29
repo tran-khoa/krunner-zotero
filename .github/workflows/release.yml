@@ -23,7 +23,6 @@ jobs:
     env:
       TAG: ${{ github.ref_name }}
       GH_TOKEN: ${{ github.token }}
-      STORE_USERNAME: ${{ secrets.OPENDESKTOP_USERNAME }}
     steps:
     - uses: actions/checkout@v6
 
@@ -47,16 +46,11 @@ jobs:
           gh release create "$TAG" --verify-tag --title "$TAG" --notes-from-tag
         gh release upload "$TAG" "krunner-zotero-${TAG#v}.zip" --clobber
 
-    # Unofficial action that logs in with the account password, hence pinned to a reviewed commit (v1.1.1)
-    - name: Publish to KDE Store
-      if: env.STORE_USERNAME != ''
-      uses: LabyStudio/opendesktop-publish@1189234f8ceb3e6413a5474e52d84a2496baf79d
-      with:
-        product-id: 2218889
-        username: ${{ secrets.OPENDESKTOP_USERNAME }}
-        password: ${{ secrets.OPENDESKTOP_PASSWORD }}
-        release: ${{ github.ref_name }}
-        release-assets: krunner-zotero-*.zip
-        # Older files stay on the page, but KRunner only offers the new one
-        archive-previous: all
-        archive-method: ocs-incompatible
+  store:
+    needs: release
+    uses: ./.github/workflows/store.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      OPENDESKTOP_USERNAME: ${{ secrets.OPENDESKTOP_USERNAME }}
+      OPENDESKTOP_PASSWORD: ${{ secrets.OPENDESKTOP_PASSWORD }}
