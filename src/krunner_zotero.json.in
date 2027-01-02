@@ -8,7 +8,7 @@
     ],
     "Description": "Zotero integration for KRunner",
     "EnabledByDefault": true,
-    "Icon": "zotero",
+    "Icon": "krunner_zotero",
     "License": "MIT",
     "Name": "Zotero",
     "Version": "@CMAKE_PROJECT_VERSION@",

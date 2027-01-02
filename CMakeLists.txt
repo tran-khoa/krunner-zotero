@@ -56,6 +56,7 @@ add_definitions(
 kde_enable_exceptions()
 
 add_subdirectory(src)
+ecm_install_icons(ICONS icons/sc-apps-krunner_zotero.svg DESTINATION ${KDE_INSTALL_ICONDIR})
 # add_subdirectory(examples)
 if (BUILD_TESTING)
     add_subdirectory(tests)
